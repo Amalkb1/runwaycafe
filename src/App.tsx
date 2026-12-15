@@ -20,9 +20,9 @@ import {
   fetchSharedMenu,
   loginAdmin,
   logoutAdmin,
-  MENU_STORAGE_KEY,
   saveSharedMenu,
 } from "./lib/menu-api";
+import { supabase } from "./lib/supabase";
 import type { CartLine, Category, MenuData, MenuItem } from "./lib/types";
 
 const ORDER_ID_KEY = "runway-cafe-order-counter";
@@ -103,11 +103,23 @@ export default function App() {
   }, [refreshMenu]);
 
   useEffect(() => {
-    const sync = (event: StorageEvent) => {
-      if (event.key === MENU_STORAGE_KEY) refreshMenu().catch(() => undefined);
+    const channel = supabase
+      .channel("menu-live")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "categories" },
+        () => refreshMenu().catch(() => undefined),
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "menu_items" },
+        () => refreshMenu().catch(() => undefined),
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
     };
-    window.addEventListener("storage", sync);
-    return () => window.removeEventListener("storage", sync);
   }, [refreshMenu]);
 
   if (path === "/admin") {
@@ -398,9 +410,10 @@ function CustomerApp({
 
       {checkoutOpen && (
         <div className="overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) setCheckoutOpen(false); }}>
-          <section className="checkout-panel">
-            <div className="panel-heading"><div><span className="eyebrow muted">ORDER SUMMARY</span><h2>Review your <em>order.</em></h2></div><button className="icon-button" onClick={() => setCheckoutOpen(false)}><X /></button></div>
-            <div className="checkout-table"><span>TABLE</span><strong>{tableNumber}</strong><small>Selected for this ordering session.</small></div>
+          <section className="checkout-panel" role="dialog" aria-modal="true" aria-labelledby="checkout-title">
+            <div className="panel-heading"><div><span className="eyebrow muted">ORDER REVIEW</span><h2 id="checkout-title">Review your <em>order.</em></h2><p className="checkout-subtitle">Check the details before sending your order.</p></div><button className="icon-button" aria-label="Close order review" onClick={() => setCheckoutOpen(false)}><X /></button></div>
+            <div className="checkout-table"><div><span>TABLE</span><strong>{tableNumber}</strong></div><small>Selected for this ordering session</small></div>
+            <div className="checkout-section-title"><span>YOUR ITEMS</span><small>{cart.reduce((count, line) => count + line.quantity, 0)} items</small></div>
             <div className="checkout-items">
               {cart.map(({ item, quantity }) => {
                 const currentItem = data.items.find((entry) => entry.id === item.id);
@@ -408,10 +421,10 @@ function CustomerApp({
                 return <div key={item.id}><span>{currentItem.name} <i>× {quantity} · {money(currentItem.price)} each</i></span><strong>{money(currentItem.price * quantity)}</strong></div>;
               })}
             </div>
-            <div className="checkout-total"><span>Total amount</span><strong>{money(total)}</strong></div>
+            <div className="checkout-total"><div><span>Total amount</span><small>Taxes included</small></div><strong>{money(total)}</strong></div>
             <label className="instruction-label" htmlFor="instructions">SPECIAL INSTRUCTIONS <span>OPTIONAL</span></label>
             <textarea id="instructions" value={instructions} maxLength={1000} onChange={(event) => setInstructions(event.target.value)} placeholder="Allergies, no onions, extra napkins…" />
-            <div className="checkout-help"><ShoppingBag size={15} /><span>Your WhatsApp will open with your order details. Please press <strong>SEND</strong> to submit it. Staff will manually confirm your order.</span></div>
+            <div className="checkout-help"><ShoppingBag size={16} /><span>WhatsApp will open with your order. Press <strong>SEND</strong> to submit it; staff will confirm it shortly.</span></div>
             {orderError && <div className="alert alert-error">{orderError}</div>}
             <button className="checkout-button whatsapp-button" onClick={() => void openWhatsApp()} disabled={cart.length === 0 || validating}>
               {validating ? "CHECKING LATEST MENU…" : <>PLACE ORDER ON WHATSAPP <ArrowRight size={16} /></>}
@@ -461,17 +474,31 @@ function AdminApp({
     setError("");
     try {
       await updateMenu(next);
-      setNotice("Shared menu saved to local storage.");
+      setNotice("Shared menu saved to Supabase.");
       return true;
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "The menu could not be saved.");
+      setError(getErrorMessage(saveError, "The menu could not be saved."));
       if (saveError instanceof Error && /changed/i.test(saveError.message)) {
         refreshMenu().catch(() => undefined);
       }
+
       return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  function getErrorMessage(error: unknown, fallback: string): string {
+    if (error instanceof Error) return error.message;
+    if (
+      error &&
+      typeof error === "object" &&
+      "message" in error &&
+      typeof error.message === "string"
+    ) {
+      return error.message;
+    }
+    return fallback;
   }
 
   const nav = [
@@ -565,13 +592,13 @@ function AdminLogin({ onLogin }: { onLogin: (password: string) => Promise<void> 
       <form className="login-card" onSubmit={submit}>
         <span className="eyebrow muted">STAFF ACCESS</span>
         <h1>Admin sign in</h1>
-        <p>Sign in with the server-side admin password.</p>
+        <p>Sign in with the password for 369amalkb@gmail.com.</p>
         <label>PASSWORD<input type="password" value={value} onChange={(event) => setValue(event.target.value)} autoFocus /></label>
         {error && <div className="alert alert-error">{error}</div>}
         <button className="dark-button" type="submit" disabled={busy}>{busy ? "SIGNING IN…" : <>SIGN IN <ArrowRight size={15} /></>}</button>
         <a className="login-back" href="/">← Back to the menu</a>
       </form>
-      <small className="login-footnote">Admin password and session are verified on the server.</small>
+      <small className="login-footnote">Admin password and session are verified by Supabase.</small>
     </main>
   );
 }
@@ -580,14 +607,14 @@ function AdminOverview({ data }: { data: MenuData }) {
   const available = data.items.filter((item) => item.is_available).length;
   return (
     <div className="overview-page">
-      <div className="admin-welcome"><div><span className="eyebrow muted">RUNWAY CAFE MENU</span><h2>Manage your <em>menu.</em></h2><p>Changes are saved to the browser's shared menu storage.</p></div></div>
+      <div className="admin-welcome"><div><span className="eyebrow muted">RUNWAY CAFE MENU</span><h2>Manage your <em>menu.</em></h2><p>Changes are saved to the shared Supabase database.</p></div></div>
       <div className="stat-grid">
         <StatCard label="Total menu items" value={data.items.length.toString()} />
         <StatCard label="Available items" value={available.toString()} />
         <StatCard label="Unavailable items" value={(data.items.length - available).toString()} />
         <StatCard label="Food categories" value={data.categories.length.toString()} />
       </div>
-      <div className="admin-note"><Settings size={16} /><span><strong>Local shared menu:</strong> this browser uses menu.json as the initial seed and stores edits in localStorage.</span></div>
+      <div className="admin-note"><Settings size={16} /><span><strong>Supabase shared menu:</strong> menu changes are stored in the database and synchronized across devices.</span></div>
     </div>
   );
 }
@@ -620,7 +647,7 @@ function AdminMenu({ data, busy, saveData, onEdit }: {
               {item.image_url ? <img src={item.image_url} alt="" /> : <div className="menu-admin-placeholder"><ChefHat /></div>}
               <div className="menu-admin-info"><strong>{item.name}</strong><span>{category?.name ?? "Uncategorised"} · {money(item.price)}</span><small>{item.description}</small></div>
               <button className={item.is_available ? "availability-toggle available" : "availability-toggle"} disabled={busy} onClick={() => void toggle(item)}><i />{item.is_available ? "AVAILABLE" : "UNAVAILABLE"}</button>
-              <div className="row-actions"><button disabled={busy} onClick={() => onEdit(item)}><Edit3 size={15} /> Edit</button><button disabled={busy} className="delete-action" onClick={() => void remove(item)}><Trash2 size={15} /> Delete</button></div>
+              <div className="row-actions"><button disabled={busy} onClick={() => onEdit(item)} aria-label={`Edit ${item.name}`}><Edit3 size={15} /><span>Edit</span></button><button disabled={busy} className="delete-action" onClick={() => void remove(item)} aria-label={`Delete ${item.name}`}><Trash2 size={15} /><span>Delete</span></button></div>
             </article>
           );
         })}
@@ -682,7 +709,7 @@ function AdminCategories({ data, busy, saveData }: {
         {[...data.categories].sort((a, b) => a.display_order - b.display_order).map((category, index) => (
           <div className="category-admin-row" key={category.id}>
             <span>{String(index + 1).padStart(2, "0")}</span><strong>{category.name}</strong>
-            <div><button disabled={busy || index === 0} onClick={() => void move(category, -1)}>↑</button><button disabled={busy || index === data.categories.length - 1} onClick={() => void move(category, 1)}>↓</button><button disabled={busy} onClick={() => void rename(category)}>Rename</button><button disabled={busy} onClick={() => void remove(category)}><Trash2 size={14} /></button></div>
+            <div className="category-actions"><button disabled={busy || index === 0} onClick={() => void move(category, -1)} aria-label={`Move ${category.name} up`}>↑</button><button disabled={busy || index === data.categories.length - 1} onClick={() => void move(category, 1)} aria-label={`Move ${category.name} down`}>↓</button><button disabled={busy} onClick={() => void rename(category)}><Edit3 size={13} /><span>Rename</span></button><button disabled={busy} onClick={() => void remove(category)} aria-label={`Delete ${category.name}`}><Trash2 size={14} /></button></div>
           </div>
         ))}
       </div>
